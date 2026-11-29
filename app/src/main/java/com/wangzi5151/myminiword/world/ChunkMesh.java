@@ -56,10 +56,20 @@ public class ChunkMesh {
         final int[] mask = new int[SX * SY];
         final int[] p = new int[3];
         final Chunk[] neighbors = new Chunk[9];
+        // Scratch reused by greedy meshing (previously allocated per face).
+        final int[] q = new int[3];
+        final int[] pos = new int[3];
+        final int[] cu = new int[4];
+        final int[] cv = new int[4];
+        final int[] a = new int[3];
         final MeshBuffer opaque = new MeshBuffer(8192, 6144);
         final MeshBuffer transparent = new MeshBuffer(2048, 1536);
         final MeshBuffer liquid = new MeshBuffer(1536, 1024);
     }
+
+    private static final int[] DIMS = {SX, SY, SZ};
+    private static final int[] SU = {-1, 1, 1, -1};
+    private static final int[] SV = {-1, -1, 1, 1};
 
     private static final ThreadLocal<Ctx> CTX = new ThreadLocal<Ctx>() {
         @Override
@@ -75,7 +85,7 @@ public class ChunkMesh {
         ctx.transparent.reset();
         ctx.liquid.reset();
 
-        greedyOpaque(ctx.pad, ctx.opaque, ctx.mask, ctx.p);
+        greedyOpaque(ctx, ctx.pad, ctx.opaque, ctx.mask, ctx.p);
         perFaceNonOpaque(ctx.pad, ctx.transparent, ctx.liquid);
         emitRails(ctx.pad, ctx.transparent);
 
@@ -109,9 +119,9 @@ public class ChunkMesh {
     }
 
     // ---- Greedy meshing for opaque blocks ----
-    private static void greedyOpaque(byte[] pad, MeshBuffer out, int[] mask, int[] xyz) {
-        int[] dims = {SX, SY, SZ};
-        int[] q = new int[3];
+    private static void greedyOpaque(Ctx ctx, byte[] pad, MeshBuffer out, int[] mask, int[] xyz) {
+        int[] dims = DIMS;
+        int[] q = ctx.q;
 
         for (int d = 0; d < 3; d++) {
             int u, v;
@@ -168,9 +178,9 @@ public class ChunkMesh {
                             if (done) break;
                             h++;
                         }
-                        int[] pos = new int[3];
+                        int[] pos = ctx.pos;
                         pos[d] = xyz[d];
-                        emitGreedy(out, pad, d, u, v, pos, i, j, w, h, c);
+                        emitGreedy(ctx, out, pad, d, u, v, pos, i, j, w, h, c);
                         for (int l = 0; l < h; l++)
                             for (int k = 0; k < w; k++)
                                 mask[(j + l) * mw + i + k] = 0;
@@ -189,7 +199,7 @@ public class ChunkMesh {
         }
     }
 
-    private static void emitGreedy(MeshBuffer out, byte[] pad,
+    private static void emitGreedy(Ctx ctx, MeshBuffer out, byte[] pad,
                                    int d, int u, int v, int[] pos, int i, int j, int w, int h, int c) {
         int sign = c > 0 ? 1 : -1;
         int block = c > 0 ? c : -c;
@@ -199,11 +209,11 @@ public class ChunkMesh {
         if (BlockType.GLOW[block]) baseShade *= 1.75f;
         boolean vFlip = (d != 1);
 
-        int[] cu = {i, i + w, i + w, i};
-        int[] cv = {j, j, j + h, j + h};
-        int[] su = {-1, 1, 1, -1};
-        int[] sv = {-1, -1, 1, 1};
-        int[] a = new int[3];
+        int[] cu = ctx.cu;
+        int[] cv = ctx.cv;
+        cu[0] = i; cu[1] = i + w; cu[2] = i + w; cu[3] = i;
+        cv[0] = j; cv[1] = j; cv[2] = j + h; cv[3] = j + h;
+        int[] a = ctx.a;
 
         out.ensureRoom(4, 6);
         int base = out.vertexBase();
@@ -213,15 +223,15 @@ public class ChunkMesh {
             pos[u] = cu[k];
             pos[v] = cv[k];
 
-            int iu2 = su[k] < 0 ? i : iu;
-            int jv2 = sv[k] < 0 ? j : jv;
+            int iu2 = SU[k] < 0 ? i : iu;
+            int jv2 = SV[k] < 0 ? j : jv;
             int bd = sign > 0 ? pos[d] : pos[d] - 1;
 
-            a[d] = bd + sign; a[u] = iu2 + su[k]; a[v] = jv2;
+            a[d] = bd + sign; a[u] = iu2 + SU[k]; a[v] = jv2;
             int occ1 = opaqueId(padGet(pad, a[0], a[1], a[2])) ? 1 : 0;
-            a[d] = bd + sign; a[u] = iu2; a[v] = jv2 + sv[k];
+            a[d] = bd + sign; a[u] = iu2; a[v] = jv2 + SV[k];
             int occ2 = opaqueId(padGet(pad, a[0], a[1], a[2])) ? 1 : 0;
-            a[d] = bd + sign; a[u] = iu2 + su[k]; a[v] = jv2 + sv[k];
+            a[d] = bd + sign; a[u] = iu2 + SU[k]; a[v] = jv2 + SV[k];
             int occC = opaqueId(padGet(pad, a[0], a[1], a[2])) ? 1 : 0;
 
             int ao = (occ1 == 1 && occ2 == 1) ? 0 : 3 - (occ1 + occ2 + occC);

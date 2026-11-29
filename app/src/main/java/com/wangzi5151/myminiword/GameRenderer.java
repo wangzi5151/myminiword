@@ -70,6 +70,7 @@ public class GameRenderer implements GLSurfaceView.Renderer {
             "uniform vec3 uCamPos;\n" +
             "uniform vec3 uSunDir;\n" +
             "uniform vec3 uSunColor;\n" +
+            "uniform vec3 uLightTint;\n" +
             "uniform float uShadowEnabled;\n" +
             "uniform float uShadowTexel;\n" +
             "uniform float uFogStart;\n" +
@@ -92,15 +93,14 @@ public class GameRenderer implements GLSurfaceView.Renderer {
             "  p = p * 0.5 + 0.5;\n" +
             "  if (p.x < 0.0 || p.x > 1.0 || p.y < 0.0 || p.y > 1.0 || p.z > 1.0) return 1.0;\n" +
             "  float bias = 0.0012;\n" +
-            "  float sum = 0.0;\n" +
-            "  for (int i = -1; i <= 1; i++) {\n" +
-            "    for (int j = -1; j <= 1; j++) {\n" +
-            "      vec2 o = vec2(float(i), float(j)) * uShadowTexel;\n" +
-            "      float d = unpackDepth(texture2D(uShadow, p.xy + o));\n" +
-            "      sum += (p.z - bias > d) ? 0.0 : 1.0;\n" +
-            "    }\n" +
-            "  }\n" +
-            "  return sum / 9.0;\n" +
+            "  // 5-tap cross PCF: center + 4 diagonals (cheaper than 3x3, barely visible).\n" +
+            "  float d0 = p.z - bias > unpackDepth(texture2D(uShadow, p.xy)) ? 0.0 : 1.0;\n" +
+            "  vec2 o = vec2(1.35) * uShadowTexel;\n" +
+            "  float d1 = p.z - bias > unpackDepth(texture2D(uShadow, p.xy + vec2(o.x, 0.0))) ? 0.0 : 1.0;\n" +
+            "  float d2 = p.z - bias > unpackDepth(texture2D(uShadow, p.xy + vec2(-o.x, 0.0))) ? 0.0 : 1.0;\n" +
+            "  float d3 = p.z - bias > unpackDepth(texture2D(uShadow, p.xy + vec2(0.0, o.y))) ? 0.0 : 1.0;\n" +
+            "  float d4 = p.z - bias > unpackDepth(texture2D(uShadow, p.xy + vec2(0.0, -o.y))) ? 0.0 : 1.0;\n" +
+            "  return (d0 + d1 + d2 + d3 + d4) * 0.2;\n" +
             "}\n" +
             "void main(){\n" +
             "  vec2 local = fract(vTileLocal);\n" +
@@ -111,14 +111,14 @@ public class GameRenderer implements GLSurfaceView.Renderer {
             "  if (uWave > 0.5) {\n" +
             "    bright *= 1.0 + 0.10 * sin(vWorld.x * 1.3 + uTime * 2.0) * cos(vWorld.z * 1.1 - uTime * 1.6);\n" +
             "  }\n" +
-            "  c.rgb *= bright;\n" +
+            "  c.rgb *= bright * uLightTint;\n" +
             "  if (uWave < 0.5) {\n" +
             "    float sh = shadowFactor();\n" +
             "    c.rgb *= mix(0.60, 1.0, sh);\n" +
             "  }\n" +
             "  if (uWave > 0.5) {\n" +
-            "    float dYdx = cos(vWorld.x * 0.6 + uTime * 1.7) * 0.03;\n" +
-            "    float dYdz = -sin(vWorld.z * 0.55 + uTime * 1.3) * 0.0275;\n" +
+            "    float dYdx = cos(vWorld.x * 0.6 + uTime * 1.7) * 0.03 + cos(vWorld.x * 1.7 - uTime * 2.3) * 0.012;\n" +
+            "    float dYdz = -sin(vWorld.z * 0.55 + uTime * 1.3) * 0.0275 - sin(vWorld.z * 1.5 + uTime * 2.1) * 0.012;\n" +
             "    vec3 N = normalize(vec3(-dYdx, 1.0, -dYdz));\n" +
             "    vec3 V = normalize(uCamPos - vWorld);\n" +
             "    vec3 H = normalize(V + uSunDir);\n" +
@@ -128,6 +128,7 @@ public class GameRenderer implements GLSurfaceView.Renderer {
             "    c.rgb = mix(c.rgb, uFogColor, clamp(fres, 0.0, 1.0) * 0.45);\n" +
             "  }\n" +
             "  float f = clamp((vDist - uFogStart) / (uFogEnd - uFogStart), 0.0, 1.0);\n" +
+            "  f = f * f * (3.0 - 2.0 * f);\n" +
             "  c.rgb = mix(c.rgb, uFogColor, f);\n" +
             "  gl_FragColor = c;\n" +
             "}\n";
@@ -191,14 +192,17 @@ public class GameRenderer implements GLSurfaceView.Renderer {
             "varying mediump float vDist;\n" +
             "uniform sampler2D uCloudTex;\n" +
             "uniform vec3 uFogColor;\n" +
+            "uniform vec3 uTint;\n" +
             "uniform float uFogStart;\n" +
             "uniform float uFogEnd;\n" +
             "uniform float uAlpha;\n" +
             "void main(){\n" +
             "  vec4 c = texture2D(uCloudTex, vUV);\n" +
             "  if (c.a < 0.03) discard;\n" +
+            "  vec3 col = c.rgb * uTint;\n" +
             "  float f = clamp((vDist - uFogStart) / (uFogEnd - uFogStart), 0.0, 1.0);\n" +
-            "  vec3 col = mix(c.rgb, uFogColor, f);\n" +
+            "  f = f * f * (3.0 - 2.0 * f);\n" +
+            "  col = mix(col, uFogColor, f);\n" +
             "  gl_FragColor = vec4(col, c.a * uAlpha * (1.0 - f * 0.5));\n" +
             "}\n";
 
@@ -378,6 +382,7 @@ public class GameRenderer implements GLSurfaceView.Renderer {
     private int aPos, aTile, aShade;
     private int uMVP, uChunkOffset, uTex, uFogColor, uFogStart, uFogEnd, uAmbient, uTime, uWave;
     private int uCamPos, uSunDir, uSunColor, uShadow, uShadowVP, uShadowEnabled, uShadowTexel;
+    private int uLightTint;
     private int lPos, lMVP, lColor;
     private int shPos, shMVP, shOffset;
     private int pbPos, pbScene, pbThreshold;
@@ -385,7 +390,7 @@ public class GameRenderer implements GLSurfaceView.Renderer {
     private int pcPos, pcScene, pcBloom, pcSunColor, pcExposure, pcBloomStrength;
     private int skyPos, skyFwd, skyRight, skyUp, skyTan, skyAspect;
     private int skySunDir, skyMoonDir, skySunColor, skyTop, skyBottom, skyNight, skyTime;
-    private int cldPos, cldUV, cldMVP, cldTex, cldFog, cldFogStart, cldFogEnd, cldAlpha;
+    private int cldPos, cldUV, cldMVP, cldTex, cldFog, cldTint, cldFogStart, cldFogEnd, cldAlpha;
     private int screenW = 1, screenH = 1;
     private int prPos, prColor, prCorner, prMVP, prRight, prUp, prSize;
 
@@ -449,6 +454,13 @@ public class GameRenderer implements GLSurfaceView.Renderer {
     private float sunColR, sunColG, sunColB;
     private float ambient, nightFactor;
     private float cloudAlpha = 1f;
+    private float lightTintR = 1f, lightTintG = 1f, lightTintB = 1f;
+    private float cloudTintR = 1f, cloudTintG = 1f, cloudTintB = 1f;
+    // Shadow map is re-rendered only when the sun, camera or blocks change.
+    private boolean shadowDirty = true;
+    private float lastShadowSunX, lastShadowSunY, lastShadowSunZ;
+    private float lastShadowCamX, lastShadowCamY, lastShadowCamZ;
+    private int shadowFrameCounter = 0;
     private final FloatBuffer highlightBuffer = ByteBuffer.allocateDirect(24 * 3 * 4)
             .order(ByteOrder.nativeOrder()).asFloatBuffer();
     private final float[] hlVerts = new float[24 * 3];
@@ -648,6 +660,7 @@ public class GameRenderer implements GLSurfaceView.Renderer {
         uShadowVP = blockShader.getUniform("uShadowVP");
         uShadowEnabled = blockShader.getUniform("uShadowEnabled");
         uShadowTexel = blockShader.getUniform("uShadowTexel");
+        uLightTint = blockShader.getUniform("uLightTint");
 
         lineShader = new ShaderProgram(LINE_VS, LINE_FS);
         lPos = lineShader.getAttribute("aPos");
@@ -675,6 +688,7 @@ public class GameRenderer implements GLSurfaceView.Renderer {
         cldMVP = cloudShader.getUniform("uMVP");
         cldTex = cloudShader.getUniform("uCloudTex");
         cldFog = cloudShader.getUniform("uFogColor");
+        cldTint = cloudShader.getUniform("uTint");
         cldFogStart = cloudShader.getUniform("uFogStart");
         cldFogEnd = cloudShader.getUniform("uFogEnd");
         cldAlpha = cloudShader.getUniform("uAlpha");
@@ -1037,9 +1051,11 @@ public class GameRenderer implements GLSurfaceView.Renderer {
         if (dt > 0.1f) dt = 0.1f;
         updateFps(now);
 
-        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT | GLES20.GL_DEPTH_BUFFER_BIT);
         if (Diag.hasError()) return;
-        if (!worldReady || world == null) return;
+        if (!worldReady || world == null) {
+            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT | GLES20.GL_DEPTH_BUFFER_BIT);
+            return;
+        }
 
         if (controls != null) {
             controls.loadProgress = world.getProgress();
@@ -1111,7 +1127,32 @@ public class GameRenderer implements GLSurfaceView.Renderer {
             boolean usePost = postEnabled && (settings == null || settings.postFx);
             shadowActive = shadowEnabled && (settings == null || settings.shadows) && sunDirY > 0.10f;
             if (shadowActive) {
-                renderShadowMap();
+                // The day is 240s long: re-render the shadow map only when the sun,
+                // the camera or a block changed, at most every ~0.5s as a fallback.
+                if (sunDirX != lastShadowSunX || sunDirY != lastShadowSunY || sunDirZ != lastShadowSunZ) {
+                    lastShadowSunX = sunDirX;
+                    lastShadowSunY = sunDirY;
+                    lastShadowSunZ = sunDirZ;
+                    shadowDirty = true;
+                }
+                float sdx = camera.x - lastShadowCamX;
+                float sdy = camera.y - lastShadowCamY;
+                float sdz = camera.z - lastShadowCamZ;
+                if (sdx * sdx + sdy * sdy + sdz * sdz > 9f) { // camera moved > 3 blocks
+                    lastShadowCamX = camera.x;
+                    lastShadowCamY = camera.y;
+                    lastShadowCamZ = camera.z;
+                    shadowDirty = true;
+                }
+                shadowFrameCounter++;
+                if (shadowFrameCounter >= 30) {
+                    shadowFrameCounter = 0;
+                    shadowDirty = true;
+                }
+                if (shadowDirty) {
+                    shadowDirty = false;
+                    renderShadowMap();
+                }
             }
 
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, usePost ? sceneFbo : 0);
@@ -1177,6 +1218,16 @@ public class GameRenderer implements GLSurfaceView.Renderer {
         ambient = 0.30f + 0.70f * day + 0.10f * twilight * (1f - night);
         nightFactor = night;
         cloudAlpha = 0.35f + 0.65f * day;
+
+        // Light colour cast: warm at dusk/dawn, cool blue at night.
+        lightTintR = 1f + 0.12f * twilight - 0.20f * night;
+        lightTintG = 1f - 0.06f * twilight - 0.12f * night;
+        lightTintB = 1f - 0.16f * twilight + 0.18f * night;
+
+        // Clouds follow the sky: warm grey at dusk, deep blue at night.
+        cloudTintR = day + 1.05f * twilight + 0.18f * night;
+        cloudTintG = day + 0.95f * twilight + 0.22f * night;
+        cloudTintB = day + 0.88f * twilight + 0.34f * night;
 
         // Weather: overcast skies, denser fog, occasional lightning.
         float wet = weather.wetness;
@@ -1424,6 +1475,7 @@ public class GameRenderer implements GLSurfaceView.Renderer {
                             && !player.wouldCollideAt(nx, ny, nz)
                             && (inventory == null || inventory.remove(input.selectedBlock, 1))) {
                         world.setBlock(nx, ny, nz, input.selectedBlock);
+                        shadowDirty = true;
                         spawnParticles(nx + 0.5f, ny + 0.5f, nz + 0.5f, input.selectedBlock, 8);
                     }
                 }
@@ -1651,6 +1703,7 @@ public class GameRenderer implements GLSurfaceView.Renderer {
             spawnParticles(breakX + 0.5f, breakY + 0.5f, breakZ + 0.5f, bid, 18);
             if (inventory != null) inventory.add(bid, 1);
             world.setBlock(breakX, breakY, breakZ, 0);
+            shadowDirty = true;
             breakProgress = 0f;
             breakX = Integer.MIN_VALUE;
         }
@@ -1685,8 +1738,9 @@ public class GameRenderer implements GLSurfaceView.Renderer {
         camera.z += camRight[2] * bobSide;
 
         float targetFov = 74f + (player.sprinting ? 3.5f : 0f) - (underwater ? 3f : 0f);
-        if (Math.abs(targetFov - currentFov) > 0.08f) {
-            currentFov = targetFov;
+        float fovDelta = targetFov - currentFov;
+        if (Math.abs(fovDelta) > 0.01f) {
+            currentFov += fovDelta * 0.12f;   // smooth sprint/underwater FOV transition
             camera.setPerspective(currentFov, aspect, 0.05f, 360f);
         }
         camera.updateView();
@@ -1724,7 +1778,7 @@ public class GameRenderer implements GLSurfaceView.Renderer {
         GLES20.glUniform3f(skyFwd, camFwd[0], camFwd[1], camFwd[2]);
         GLES20.glUniform3f(skyRight, camRight[0], camRight[1], camRight[2]);
         GLES20.glUniform3f(skyUp, camUp[0], camUp[1], camUp[2]);
-        GLES20.glUniform1f(skyTan, (float) Math.tan(Math.toRadians(74f / 2f)));
+        GLES20.glUniform1f(skyTan, (float) Math.tan(Math.toRadians(currentFov / 2f)));
         GLES20.glUniform1f(skyAspect, aspect);
         GLES20.glUniform3f(skySunDir, sunDirX, sunDirY, sunDirZ);
         GLES20.glUniform3f(skyMoonDir, moonDirX, moonDirY, moonDirZ);
@@ -1845,6 +1899,7 @@ public class GameRenderer implements GLSurfaceView.Renderer {
         GLES20.glUniform1f(uFogStart, fogStart);
         GLES20.glUniform1f(uFogEnd, fogEnd);
         GLES20.glUniform1f(uAmbient, ambient);
+        GLES20.glUniform3f(uLightTint, lightTintR, lightTintG, lightTintB);
         GLES20.glUniform1f(uTime, (float) (System.nanoTime() / 1e9));
         GLES20.glUniform1f(uWave, 0f);
         GLES20.glUniform3f(uCamPos, camera.x, camera.y, camera.z);
@@ -1921,6 +1976,7 @@ public class GameRenderer implements GLSurfaceView.Renderer {
         GLES20.glUniformMatrix4fv(cldMVP, 1, false, vp, 0);
         GLES20.glUniform1i(cldTex, 0);
         GLES20.glUniform3f(cldFog, fogR, fogG, fogB);
+        GLES20.glUniform3f(cldTint, cloudTintR, cloudTintG, cloudTintB);
         GLES20.glUniform1f(cldFogStart, fogStart);
         GLES20.glUniform1f(cldFogEnd, fogEnd);
         GLES20.glUniform1f(cldAlpha, alpha);
@@ -2199,6 +2255,7 @@ public class GameRenderer implements GLSurfaceView.Renderer {
         GLES20.glUniform1f(uWave, 0f);
         GLES20.glUniform1f(uShadowEnabled, 0f);
         GLES20.glUniform1f(uAmbient, Math.max(ambient, 0.55f));
+        GLES20.glUniform3f(uLightTint, lightTintR, lightTintG, lightTintB);
         GLES20.glUniform1f(uFogStart, 1000f);
         GLES20.glUniform1f(uFogEnd, 2000f);
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
@@ -2272,6 +2329,7 @@ public class GameRenderer implements GLSurfaceView.Renderer {
         GLES20.glUniform1f(uWave, 0f);
         GLES20.glUniform1f(uShadowEnabled, 0f);
         GLES20.glUniform1f(uAmbient, ambient);
+        GLES20.glUniform3f(uLightTint, lightTintR, lightTintG, lightTintB);
         GLES20.glUniform3f(uFogColor, fogR, fogG, fogB);
         GLES20.glUniform1f(uFogStart, Math.max(24f, renderDist - 64f));
         GLES20.glUniform1f(uFogEnd, renderDist);
@@ -2410,6 +2468,7 @@ public class GameRenderer implements GLSurfaceView.Renderer {
         GLES20.glUniform1f(uWave, 0f);
         GLES20.glUniform1f(uShadowEnabled, 0f);
         GLES20.glUniform1f(uAmbient, ambient);
+        GLES20.glUniform3f(uLightTint, lightTintR, lightTintG, lightTintB);
         GLES20.glUniform3f(uFogColor, fogR, fogG, fogB);
         GLES20.glUniform1f(uFogStart, Math.max(24f, renderDist - 64f));
         GLES20.glUniform1f(uFogEnd, renderDist);

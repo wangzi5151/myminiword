@@ -29,6 +29,14 @@ public class TerrainGenerator {
     private final Noise floraNoise;
     private final Decoration decoration;
 
+    // Reused across chunk generations (each worker thread gets its own).
+    private static final ThreadLocal<int[][]> HEIGHTS = new ThreadLocal<int[][]>() {
+        @Override
+        protected int[][] initialValue() {
+            return new int[Chunk.SIZE_X][Chunk.SIZE_Z];
+        }
+    };
+
     public TerrainGenerator(long seed) {
         this.seed = seed;
         continentNoise = new Noise(seed);
@@ -56,7 +64,7 @@ public class TerrainGenerator {
         final int baseZ = chunk.cz * Chunk.SIZE_Z;
         final int sx = Chunk.SIZE_X;
         final int sz = Chunk.SIZE_Z;
-        int[][] heights = new int[sx][sz];
+        final int[][] heights = HEIGHTS.get();
 
         for (int x = 0; x < sx; x++) {
             for (int z = 0; z < sz; z++) {

@@ -9,6 +9,7 @@ import java.nio.ByteOrder;
 import java.nio.FloatBuffer;
 import java.nio.ShortBuffer;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -34,11 +35,29 @@ public class World {
     private final CityGenerator cityGenerator;
     private final ConcurrentHashMap<Long, Chunk> chunks = new ConcurrentHashMap<>();
 
-    private final ConcurrentLinkedQueue<long[]> genQueue = new ConcurrentLinkedQueue<>();
+    private static final Comparator<long[]> NEAREST_FIRST = new Comparator<long[]>() {
+        @Override
+        public int compare(long[] a, long[] b) {
+            return Long.compare(a[2], b[2]);
+        }
+    };
+    private final java.util.concurrent.PriorityBlockingQueue<long[]> genQueue =
+            new java.util.concurrent.PriorityBlockingQueue<>(64, NEAREST_FIRST);
     private final java.util.Set<Long> genSet = ConcurrentHashMap.newKeySet();
-    private final ConcurrentLinkedQueue<long[]> meshQueue = new ConcurrentLinkedQueue<>();
+    private final java.util.concurrent.PriorityBlockingQueue<long[]> meshQueue =
+            new java.util.concurrent.PriorityBlockingQueue<>(64, NEAREST_FIRST);
     private final java.util.Set<Long> meshSet = ConcurrentHashMap.newKeySet();
     private final ConcurrentLinkedQueue<Chunk> deleteQueue = new ConcurrentLinkedQueue<>();
+    // Chunks with freshly meshed data waiting for GL upload (drained each frame).
+    private final ConcurrentLinkedQueue<Chunk> uploadQueue = new ConcurrentLinkedQueue<>();
+    private final java.util.Set<Long> uploadSet = ConcurrentHashMap.newKeySet();
+
+    // Reusable direct buffers for glBufferData copies (GL thread only).
+    private ByteBuffer uploadFbb = ByteBuffer.allocateDirect(16384).order(ByteOrder.nativeOrder());
+    private FloatBuffer uploadFbuf = uploadFbb.asFloatBuffer();
+    private ByteBuffer uploadSbb = ByteBuffer.allocateDirect(16384).order(ByteOrder.nativeOrder());
+    private ShortBuffer uploadSbuf = uploadSbb.asShortBuffer();
+    private static final int[] ONE_ID = new int[1];
 
     private volatile Chunk[] snapshot = new Chunk[0];
     private volatile boolean snapshotDirty = true;
@@ -116,6 +135,7 @@ public class World {
                     Chunk c = chunks.get(key((int) t[0], (int) t[1]));
                     if (c != null && c.generated) {
                         ChunkMesh.build(World.this, c);
+                        enqueueUpload(c);
                     }
                     continue;
                 }
@@ -197,7 +217,7 @@ public class World {
                     int cx = ccx + dx, cz = ccz + dz;
                     long k = key(cx, cz);
                     if (!chunks.containsKey(k) && genSet.add(k)) {
-                        genQueue.add(new long[]{cx, cz});
+                        genQueue.add(new long[]{cx, cz, dx * (long) dx + dz * (long) dz});
                     }
                 }
             }
@@ -220,7 +240,15 @@ public class World {
     private void enqueueMesh(int cx, int cz) {
         long k = key(cx, cz);
         if (chunks.containsKey(k) && meshSet.add(k)) {
-            meshQueue.add(new long[]{cx, cz});
+            int dx = cx - centerCX, dz = cz - centerCZ;
+            meshQueue.add(new long[]{cx, cz, dx * (long) dx + dz * (long) dz});
+        }
+    }
+
+    private void enqueueUpload(Chunk c) {
+        long k = key(c.cx, c.cz);
+        if (uploadSet.add(k)) {
+            uploadQueue.add(c);
         }
     }
 
@@ -238,8 +266,9 @@ public class World {
         if (saveFile != null && saveFile.exists()) saveFile.delete();
         for (Chunk c : chunks.values()) {
             c.generated = false;
+            int dx = c.cx - centerCX, dz = c.cz - centerCZ;
             if (genSet.add(key(c.cx, c.cz))) {
-                genQueue.add(new long[]{c.cx, c.cz});
+                genQueue.add(new long[]{c.cx, c.cz, dx * (long) dx + dz * (long) dz});
             }
         }
         generatedCount.set(0);
@@ -309,10 +338,12 @@ public class World {
         c.set(x & 15, y, z & 15, (byte) id);
         recordEdit(cx, cz, Chunk.index(x & 15, y, z & 15), (byte) id);
         enqueueMesh(cx, cz);
-        enqueueMesh(cx - 1, cz);
-        enqueueMesh(cx + 1, cz);
-        enqueueMesh(cx, cz - 1);
-        enqueueMesh(cx, cz + 1);
+        // Neighbour chunks only need a rebuild when the edit sits on a chunk edge.
+        int lx = x & 15, lz = z & 15;
+        if (lx == 0) enqueueMesh(cx - 1, cz);
+        if (lx == 15) enqueueMesh(cx + 1, cz);
+        if (lz == 0) enqueueMesh(cx, cz - 1);
+        if (lz == 15) enqueueMesh(cx, cz + 1);
     }
 
     // ---- GL thread operations ----
@@ -329,37 +360,39 @@ public class World {
     private static void deleteBatches(Chunk.GlBatch[] batches) {
         for (Chunk.GlBatch b : batches) {
             if (b == null) continue;
-            if (b.vbo != -1) GLES20.glDeleteBuffers(1, new int[]{b.vbo}, 0);
-            if (b.ibo != -1) GLES20.glDeleteBuffers(1, new int[]{b.ibo}, 0);
+            if (b.vbo != -1) { ONE_ID[0] = b.vbo; GLES20.glDeleteBuffers(1, ONE_ID, 0); b.vbo = -1; }
+            if (b.ibo != -1) { ONE_ID[0] = b.ibo; GLES20.glDeleteBuffers(1, ONE_ID, 0); b.ibo = -1; }
         }
     }
 
     public void uploadPending() {
-        int budget = UPLOAD_BUDGET * 2;
-        Chunk[] list = getRenderChunks();
-        for (int i = 0; i < list.length && budget > 0; i++) {
-            Chunk c = list[i];
+        int budget = UPLOAD_BUDGET;
+        long start = System.nanoTime();
+        Chunk c;
+        while (budget > 0 && (c = uploadQueue.poll()) != null) {
+            uploadSet.remove(key(c.cx, c.cz));
+            if (chunks.get(key(c.cx, c.cz)) != c) continue; // deleted; pending data is dropped
             MeshData om = c.opaqueMesh.get();
             if (om != null) {
                 c.opaqueBatches = uploadBatches(c.opaqueBatches, om);
                 c.countOpaque = om.indexCount();
                 c.opaqueMesh.compareAndSet(om, null);
-                budget--;
             }
             MeshData tm = c.transparentMesh.get();
-            if (tm != null && budget > 0) {
+            if (tm != null) {
                 c.transparentBatches = uploadBatches(c.transparentBatches, tm);
                 c.countTransparent = tm.indexCount();
                 c.transparentMesh.compareAndSet(tm, null);
-                budget--;
             }
             MeshData lm = c.liquidMesh.get();
-            if (lm != null && budget > 0) {
+            if (lm != null) {
                 c.liquidBatches = uploadBatches(c.liquidBatches, lm);
                 c.countLiquid = lm.indexCount();
                 c.liquidMesh.compareAndSet(lm, null);
-                budget--;
             }
+            budget--;
+            // Cap the per-frame upload time so heavy chunks cannot hitch the frame.
+            if ((System.nanoTime() - start) > 4_000_000L) break;
         }
     }
 
@@ -389,8 +422,7 @@ public class World {
             vbo = ids[0];
         }
         GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, vbo);
-        FloatBuffer buf = ByteBuffer.allocateDirect(data.length * 4)
-                .order(ByteOrder.nativeOrder()).asFloatBuffer();
+        FloatBuffer buf = floatBuf(data.length);
         buf.put(data);
         buf.position(0);
         GLES20.glBufferData(GLES20.GL_ARRAY_BUFFER, data.length * 4, buf, GLES20.GL_STATIC_DRAW);
@@ -404,12 +436,31 @@ public class World {
             ibo = ids[0];
         }
         GLES20.glBindBuffer(GLES20.GL_ELEMENT_ARRAY_BUFFER, ibo);
-        ShortBuffer buf = ByteBuffer.allocateDirect(data.length * 2)
-                .order(ByteOrder.nativeOrder()).asShortBuffer();
+        ShortBuffer buf = shortBuf(data.length);
         buf.put(data);
         buf.position(0);
         GLES20.glBufferData(GLES20.GL_ELEMENT_ARRAY_BUFFER, data.length * 2, buf, GLES20.GL_STATIC_DRAW);
         return ibo;
+    }
+
+    private FloatBuffer floatBuf(int floats) {
+        int bytes = floats * 4;
+        if (uploadFbb.capacity() < bytes) {
+            uploadFbb = ByteBuffer.allocateDirect(bytes).order(ByteOrder.nativeOrder());
+            uploadFbuf = uploadFbb.asFloatBuffer();
+        }
+        uploadFbuf.clear();
+        return uploadFbuf;
+    }
+
+    private ShortBuffer shortBuf(int shorts) {
+        int bytes = shorts * 2;
+        if (uploadSbb.capacity() < bytes) {
+            uploadSbb = ByteBuffer.allocateDirect(bytes).order(ByteOrder.nativeOrder());
+            uploadSbuf = uploadSbb.asShortBuffer();
+        }
+        uploadSbuf.clear();
+        return uploadSbuf;
     }
 
     private void recordEdit(int cx, int cz, int localIndex, byte id) {
@@ -463,17 +514,8 @@ public class World {
 
     public Future<?> save() {
         if (saveFile == null || chunkEdits.isEmpty()) return null;
-        final java.util.ArrayList<Object[]> snap = new java.util.ArrayList<>(chunkEdits.size());
-        for (java.util.Map.Entry<Long, ConcurrentHashMap<Integer, Byte>> e : chunkEdits.entrySet()) {
-            ConcurrentHashMap<Integer, Byte> m = e.getValue();
-            java.util.ArrayList<int[]> entries = new java.util.ArrayList<>(m.size());
-            for (java.util.Map.Entry<Integer, Byte> be : m.entrySet()) {
-                entries.add(new int[]{be.getKey(), be.getValue()});
-            }
-            snap.add(new Object[]{e.getKey(), entries});
-        }
+        // Snapshot inside the worker thread so the GL thread never pays the boxing cost.
         Future<?> future = saveExecutor.submit(new Runnable() {
-            @SuppressWarnings("unchecked")
             @Override
             public void run() {
                 java.io.DataOutputStream out = null;
@@ -481,14 +523,14 @@ public class World {
                     java.io.File tmp = new java.io.File(saveFile.getAbsolutePath() + ".tmp");
                     out = new java.io.DataOutputStream(new java.io.BufferedOutputStream(new java.io.FileOutputStream(tmp)));
                     out.writeInt(SAVE_MAGIC);
-                    out.writeInt(snap.size());
-                    for (Object[] cc : snap) {
-                        out.writeLong((Long) cc[0]);
-                        java.util.ArrayList<int[]> entries = (java.util.ArrayList<int[]>) cc[1];
-                        out.writeInt(entries.size());
-                        for (int[] en : entries) {
-                            out.writeInt(en[0]);
-                            out.writeByte(en[1]);
+                    out.writeInt(chunkEdits.size());
+                    for (java.util.Map.Entry<Long, ConcurrentHashMap<Integer, Byte>> e : chunkEdits.entrySet()) {
+                        ConcurrentHashMap<Integer, Byte> m = e.getValue();
+                        out.writeLong(e.getKey());
+                        out.writeInt(m.size());
+                        for (java.util.Map.Entry<Integer, Byte> be : m.entrySet()) {
+                            out.writeInt(be.getKey());
+                            out.writeByte(be.getValue());
                         }
                     }
                     out.flush();
